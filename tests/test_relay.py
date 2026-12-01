@@ -366,6 +366,24 @@ def test_setup_scripts_do_not_disable_strict_ssl():
     assert "source ~/.bashrc" in scripts["bash"]
     assert ".bashrc" in scripts["unbash"]
 
+def test_setup_scripts_skip_missing_tools():
+    """A student machine without npm/git must not abort the whole setup."""
+    scripts = classrelay.render_setup_scripts("http://10.0.0.5:8080", "10.0.0.5")
+    assert "Get-Command" in scripts["windows"]
+    assert "Invoke-Step pip" in scripts["windows"]
+    assert "Invoke-Step npm" in scripts["windows"]
+    assert "Invoke-Step git" in scripts["windows"]
+    assert "Invoke-Undo git" in scripts["unwindows"]
+    assert "command -v" in scripts["bash"]
+    assert "step npm" in scripts["bash"]
+    assert "undo npm" in scripts["unbash"]
+
+
+def test_dashboard_documents_execution_policy():
+    """Students hit 'running scripts is disabled'; the console must say how to fix it."""
+    source = open(classrelay.__file__, encoding="utf-8").read()
+    assert "Set-ExecutionPolicy -Scope Process" in source
+    assert "ExecutionPolicy Bypass -File" in source
 
 def test_cache_ttl_size_and_partial_file(tmp_path):
     cache = classrelay.CacheManager(str(tmp_path), max_bytes=1000, index_ttl=30, asset_ttl=30)

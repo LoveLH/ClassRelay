@@ -923,10 +923,12 @@ def render_setup_scripts(origin: str, ip: str) -> Dict[str, str]:
     skip != 1 {{ print }}
   ' "$file" > "$tmp" && mv "$tmp" "$file"
 }}"""
+    has_tool = """command -v "$1" >/dev/null 2>&1"""
     bash = f"""#!/usr/bin/env bash
 # ClassRelay student setup.
 # Served over plain HTTP. Download and read it before you run it.
 # curl|bash cannot export variables into the shell that launched it.
+# Not every student machine has pip, npm, or git, so each tool is checked first.
 {remove_fn}
 append_classrelay_block() {{
   file="$1"
@@ -938,12 +940,37 @@ EOF
 }}
 append_classrelay_block "$HOME/.bashrc"
 append_classrelay_block "$HOME/.zshrc"
-pip config set global.index-url {q_pip} || true
-pip config set global.trusted-host {q_ip} || true
-npm config set registry {q_npm} || true
-npm config delete strict-ssl >/dev/null 2>&1 || true
-git config --global http.proxy {q_target} || true
-git config --global https.proxy {q_target} || true
+
+applied=""
+skipped=""
+step() {{
+  tool="$1"
+  shift
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    skipped="$skipped $tool"
+    return 0
+  fi
+  if "$@" >/dev/null 2>&1; then
+    applied="$applied $tool"
+  else
+    skipped="$skipped $tool(failed)"
+  fi
+}}
+
+step pip pip config set global.index-url {q_pip}
+step pip pip config set global.trusted-host {q_ip}
+step npm npm config set registry {q_npm}
+step npm npm config delete strict-ssl
+step git git config --global http.proxy {q_target}
+step git git config --global https.proxy {q_target}
+
+echo ">>> Proxy variables saved to ~/.bashrc and ~/.zshrc"
+if [ -n "$applied" ]; then
+  echo ">>> Applied:$applied"
+fi
+if [ -n "$skipped" ]; then
+  echo ">>> Not installed or failed, skipped:$skipped"
+fi
 sourced=0
 if [ -n "${{BASH_SOURCE-}}" ] && [ "${{BASH_SOURCE[0]}}" != "$0" ]; then
   sourced=1
@@ -958,22 +985,27 @@ if [ "$sourced" -eq 1 ]; then
   export https_proxy={q_target}
   echo ">>> Applied proxy variables to the current shell."
 else
-  echo ">>> Saved proxy variables to ~/.bashrc and ~/.zshrc."
   echo ">>> curl|bash cannot change the current shell. Open a new terminal, or run: source ~/.bashrc"
 fi
 echo ">>> [SUCCESS] Student configuration complete."
 """
     unbash = f"""#!/usr/bin/env bash
-# ClassRelay student restore.
+# ClassRelay student restore. Only touches tools installed on this machine.
 {remove_fn}
 remove_classrelay_block "$HOME/.bashrc"
 remove_classrelay_block "$HOME/.zshrc"
-pip config unset global.index-url || true
-pip config unset global.trusted-host || true
-npm config delete registry || true
-npm config delete strict-ssl || true
-git config --global --unset http.proxy || true
-git config --global --unset https.proxy || true
+undo() {{
+  tool="$1"
+  shift
+  command -v "$tool" >/dev/null 2>&1 || return 0
+  "$@" >/dev/null 2>&1 || true
+}}
+undo pip pip config unset global.index-url
+undo pip pip config unset global.trusted-host
+undo npm npm config delete registry
+undo npm npm config delete strict-ssl
+undo git git config --global --unset http.proxy
+undo git git config --global --unset https.proxy
 sourced=0
 if [ -n "${{BASH_SOURCE-}}" ] && [ "${{BASH_SOURCE[0]}}" != "$0" ]; then
   sourced=1
@@ -986,33 +1018,95 @@ echo ">>> [SUCCESS] Defaults restored."
 """
     windows = f"""# ClassRelay student setup for Windows.
 # Served over plain HTTP. Download and read it before you run it.
+# Not every student machine has pip, npm, or git, so each tool is checked first.
+
 $target = {ps_target}
 $ip = {ps_ip}
 Write-Host ">>> Configuring student workstation for $target" -ForegroundColor Cyan
-pip config set global.index-url {ps_pip}
-pip config set global.trusted-host {ps_ip}
-npm config set registry {ps_npm}
-npm config delete strict-ssl
+
+$applied = @()
+$skipped = @()
+$failed = @()
+
+function Invoke-Step {{
+    param([string]$Tool, [scriptblock]$Action)
+    if (-not (Get-Command $Tool -CommandType Application -ErrorAction SilentlyContinue)) {{
+        $script:skipped += $Tool
+        return
+    }}
+    try {{
+        & $Action
+        if ($LASTEXITCODE -ne 0) {{
+            $script:failed += $Tool
+            Write-Host "    [$Tool] exit code $LASTEXITCODE" -ForegroundColor Red
+            return
+        }}
+        $script:applied += $Tool
+    }} catch {{
+        $script:failed += $Tool
+        Write-Host "    [$Tool] $($_.Exception.Message)" -ForegroundColor Red
+    }}
+}}
+
+Invoke-Step pip {{
+    pip config set global.index-url {ps_pip}
+    pip config set global.trusted-host {ps_ip}
+}}
+Invoke-Step npm {{
+    npm config set registry {ps_npm}
+    npm config delete strict-ssl
+}}
+Invoke-Step git {{
+    git config --global http.proxy $target
+    git config --global https.proxy $target
+}}
+
+# Proxy variables need none of those tools, so they always apply.
 [System.Environment]::SetEnvironmentVariable('HTTP_PROXY', $target, 'User')
 [System.Environment]::SetEnvironmentVariable('HTTPS_PROXY', $target, 'User')
 $env:HTTP_PROXY = $target
 $env:HTTPS_PROXY = $target
-git config --global http.proxy $target
-git config --global https.proxy $target
+
+Write-Host ">>> Applied: HTTP_PROXY / HTTPS_PROXY" -ForegroundColor Green
+if ($applied.Count -gt 0) {{
+    Write-Host ">>> Applied: $($applied -join ', ')" -ForegroundColor Green
+}}
+if ($skipped.Count -gt 0) {{
+    Write-Host ">>> Not installed on this machine, skipped: $($skipped -join ', ')" -ForegroundColor Yellow
+}}
+if ($failed.Count -gt 0) {{
+    Write-Host ">>> Failed: $($failed -join ', ')" -ForegroundColor Red
+}}
 Write-Host ">>> [SUCCESS] Student configuration complete. Open a new terminal so proxy variables apply." -ForegroundColor Green
 """
     unwindows = """# ClassRelay student restore for Windows.
+# Only touches tools that are installed on this machine.
 Write-Host ">>> Restoring student workstation defaults..." -ForegroundColor Yellow
-pip config unset global.index-url
-pip config unset global.trusted-host
-npm config delete registry
-npm config delete strict-ssl
+
+function Invoke-Undo {{
+    param([string]$Tool, [scriptblock]$Action)
+    if (-not (Get-Command $Tool -CommandType Application -ErrorAction SilentlyContinue)) {{
+        return
+    }}
+    try {{ & $Action }} catch {{ }}
+}}
+
+Invoke-Undo pip {{
+    pip config unset global.index-url
+    pip config unset global.trusted-host
+}}
+Invoke-Undo npm {{
+    npm config delete registry
+    npm config delete strict-ssl
+}}
+Invoke-Undo git {{
+    git config --global --unset http.proxy
+    git config --global --unset https.proxy
+}}
 [System.Environment]::SetEnvironmentVariable('HTTP_PROXY', $null, 'User')
 [System.Environment]::SetEnvironmentVariable('HTTPS_PROXY', $null, 'User')
 $env:HTTP_PROXY = ''
 $env:HTTPS_PROXY = ''
-git config --global --unset http.proxy
-git config --global --unset https.proxy
 Write-Host ">>> [SUCCESS] Defaults restored. Open a new terminal so proxy variables are cleared." -ForegroundColor Green
 """
     return {"bash": bash, "unbash": unbash, "windows": windows, "unwindows": unwindows}
@@ -1632,8 +1726,22 @@ class ClassRelayHandler(http.server.BaseHTTPRequestHandler):
         <pre><code>irm {display}/setup/windows -OutFile classrelay-setup.ps1
 # SHA256 {hashes['windows']}
 # 核对后再执行:
-# powershell -File .\\classrelay-setup.ps1</code></pre>
-        <p style="margin-bottom: 4px; font-size: 13px; font-weight: bold; color: #38bdf8;">Linux / macOS</p>
+# powershell -ExecutionPolicy Bypass -File .\\classrelay-setup.ps1</code></pre>
+        <p style="margin-bottom: 4px; font-size: 13px; font-weight: bold; color: #fcd34d;">学生机提示“禁止运行脚本 / 无法加载文件”？</p>
+        <p class="warn" style="margin-top: 0;">Windows 默认执行策略会拦截下载的 .ps1，这是系统拦截，不是脚本坏了。下面任选一种处理。</p>
+        <p style="margin: 8px 0 4px 0; font-size: 13px; color: #94a3b8;">办法一（推荐）：只放开当前窗口，关掉即失效，不需要管理员</p>
+        <pre><code>Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+powershell -ExecutionPolicy Bypass -File .\\classrelay-setup.ps1</code></pre>
+        <p style="margin: 8px 0 4px 0; font-size: 13px; color: #94a3b8;">办法二：不落盘直接运行（省事，但没法先核对 SHA256）</p>
+        <pre><code>powershell -ExecutionPolicy Bypass -Command "irm {display}/setup/windows | iex"</code></pre>
+        <p style="margin: 8px 0 4px 0; font-size: 13px; color: #94a3b8;">办法三：对学生账号长期放开，做完课再撤回</p>
+        <pre><code>Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force
+# 查看当前各级策略
+Get-ExecutionPolicy -List
+# 课后还原
+Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy Undo -Force</code></pre>
+        <p style="font-size: 13px; color: #94a3b8; margin-bottom: 0;">脚本会自动跳过本机没装 pip / npm / git 的情况，不会因为缺工具而中断；代理变量始终会设置。</p>
+        <p style="margin: 16px 0 4px 0; font-size: 13px; font-weight: bold; color: #38bdf8;">Linux / macOS</p>
         <pre><code>curl -fsSL {display}/setup/bash -o classrelay-setup.sh
 # SHA256 {hashes['bash']}
 # less classrelay-setup.sh
